@@ -26,6 +26,8 @@ test("CRUD gambar Cloudinary menjaga data donasi dan membersihkan public_id lama
     update: async ({ data }) => { updates.push(data); existing = { ...existing, ...data }; return existing; },
     delete: async ({ where }) => { deletedPrograms.push(where.id); return { id: where.id }; },
   } };
+  fakePrisma.$transaction = async fn => fn(fakePrisma);
+  fakePrisma.$queryRaw = async () => [{ id: 1 }];
   const fakeStorage = {
     uploadProgramImage: async () => uploaded,
     deleteProgramImage: async (publicId) => { deletedImages.push(publicId); return true; },

@@ -7,6 +7,9 @@ const { authenticateToken, isAdmin } = require("./authMiddleware");
 const programImageUpload = require("./programImageUpload");
 
 test("upload program memerlukan admin dan membatasi format serta ukuran", async () => {
+  const dbPath = require.resolve("../db");
+  const previousDb = require.cache[dbPath];
+  require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: { user: { findUnique: async ({ where }) => ({ id: where.id, role: where.id === 1 ? "ADMIN_SISTEM" : "DONATUR" }) } } };
   const previousSecret = process.env.JWT_SECRET;
   process.env.JWT_SECRET = "program-image-test-secret";
   const app = express();
@@ -22,8 +25,8 @@ test("upload program memerlukan admin dan membatasi format serta ukuran", async 
   };
 
   try {
-    const donorToken = jwt.sign({ role: "DONATUR" }, process.env.JWT_SECRET);
-    const adminToken = jwt.sign({ role: "ADMIN_SISTEM" }, process.env.JWT_SECRET);
+    const donorToken = jwt.sign({ id: 2, role: "DONATUR" }, process.env.JWT_SECRET);
+    const adminToken = jwt.sign({ id: 1, role: "ADMIN_SISTEM" }, process.env.JWT_SECRET);
     const jpg = await sharp({ create: { width: 4, height: 4, channels: 3, background: "#065642" } }).jpeg().toBuffer();
     assert.equal((await request(null, jpg, "image/jpeg")).status, 401);
     assert.equal((await request(donorToken, jpg, "image/jpeg")).status, 403);
@@ -38,6 +41,7 @@ test("upload program memerlukan admin dan membatasi format serta ukuran", async 
     assert.equal((await request(adminToken, Buffer.alloc(5 * 1024 * 1024 + 1), "image/jpeg")).status, 413);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    if (previousDb) require.cache[dbPath] = previousDb; else delete require.cache[dbPath];
     if (previousSecret === undefined) delete process.env.JWT_SECRET;
     else process.env.JWT_SECRET = previousSecret;
   }

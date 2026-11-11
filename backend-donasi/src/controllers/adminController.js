@@ -1,87 +1,21 @@
+const { positiveInteger, text, email: validateEmail } = require("../validation");
 const prisma = require("../db");
 const bcrypt = require("bcryptjs");
-const fs = require("fs");
-const path = require("path");
-const { getUploadsDir, getUploadFilePath } = require("../uploadPaths");
-const { ASSIGNABLE_STAFF_ROLES, STAFF_ROLES, ROLES, isFullAccess } = require("../roles");
-
-// Helper simpan avatar file ke folder uploads/avatars/
-function simpanAvatarFile(userId, dataUrl) {
-  if (!dataUrl || typeof dataUrl !== "string") {
-    throw new Error("Data gambar tidak ditemukan.");
-  }
-
-  // Validasi prefix data:image
-  const matches = dataUrl.match(/^data:image\/([a-zA-Z0-9+]+);base64,(.+)$/);
-  let buffer;
-  let ext = "jpg";
-
-  if (matches) {
-    const mimeSub = matches[1].toLowerCase();
-    // Validasi format yang diizinkan: jpeg, jpg, png, webp
-    if (!["jpeg", "jpg", "png", "webp"].includes(mimeSub)) {
-      throw new Error(
-        "Format gambar tidak didukung. Harap gunakan format JPG, PNG, atau WebP.",
-      );
-    }
-    ext = mimeSub === "jpeg" ? "jpg" : mimeSub;
-    buffer = Buffer.from(matches[2], "base64");
-  } else {
-    throw new Error("Format payload gambar tidak valid.");
-  }
-
-  // Validasi ukuran maksimal 2MB
-  const MAX_SIZE = 2 * 1024 * 1024;
-  if (buffer.length > MAX_SIZE) {
-    throw new Error("Ukuran foto maksimal 2 MB.");
-  }
-
-  // Validasi Magic Bytes header signature gambar
-  const isJpeg =
-    buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
-  const isPng =
-    buffer[0] === 0x89 &&
-    buffer[1] === 0x50 &&
-    buffer[2] === 0x4e &&
-    buffer[3] === 0x47;
-  const isWebp =
-    buffer[0] === 0x52 &&
-    buffer[1] === 0x49 &&
-    buffer[2] === 0x46 &&
-    buffer[3] === 0x46 &&
-    buffer[8] === 0x57 &&
-    buffer[9] === 0x45 &&
-    buffer[10] === 0x42 &&
-    buffer[11] === 0x50;
-
-  if (!isJpeg && !isPng && !isWebp) {
-    throw new Error("File yang diunggah bukan file gambar yang valid.");
-  }
-
-  const uploadDir = path.join(getUploadsDir(), "avatars");
-  if (!fs.existsSync(uploadDir)) {
-    fs.mkdirSync(uploadDir, { recursive: true });
-  }
-
-  // Nama file unik yang dibuat oleh server
-  const filename = `avatar-${userId}-${Date.now()}-${Math.floor(Math.random() * 10000)}.${ext}`;
-  const filePath = path.join(uploadDir, filename);
-  fs.writeFileSync(filePath, buffer);
-
-  return `/uploads/avatars/${filename}`;
-}
+const { saveImage, removeImage } = require("../services/imageData");
+const { ASSIGNABLE_STAFF_ROLES, STAFF_ROLES, isFullAccess, can, PERMISSION_ROLES } = require("../roles");
 
 // 1. PENGURUS MEMBUAT AKUN PENGURUS BARU
 exports.tambahPengurus = async (req, res) => {
   try {
     const { nama, email, password } = req.body;
-    const role = req.body.role || ROLES.ADMIN_SISTEM;
+    const role = req.body.role;
+    if (!can(req.user?.role, "user.role.assign")) return res.status(403).json({ message: "Anda tidak dapat menetapkan role pengguna." });
 
     if (!ASSIGNABLE_STAFF_ROLES.includes(role)) {
       return res.status(400).json({ message: "Jabatan / role pengurus tidak valid." });
     }
 
-    if (!nama || !email || !password) {
+    if (!nama || !email || typeof password !== "string" || password.length < 6) {
       return res
         .status(400)
         .json({ message: "Nama, email, dan password wajib diisi." });
@@ -94,6 +28,7 @@ exports.tambahPengurus = async (req, res) => {
         .json({ message: "Email sudah digunakan oleh pengguna lain!" });
     }
 
+    try { text(nama, "Nama"); validateEmail(email); if (Buffer.byteLength(password) > 72) throw new Error("Password maksimal 72 byte."); } catch { return res.status(400).json({ message: "Data akun tidak valid." }); }
     const hashedPassword = await bcrypt.hash(password, 10);
 
     const newAdmin = await prisma.user.create({
@@ -117,7 +52,7 @@ exports.tambahPengurus = async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({ message: "Gagal membuat akun pengurus", error: error.message });
+      .json({ message: "Gagal membuat akun pengurus", error: "Operasi gagal diproses." });
   }
 };
 
@@ -142,7 +77,7 @@ exports.getDaftarPengurus = async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({ message: "Gagal mengambil data pengurus", error: error.message });
+      .json({ message: "Gagal mengambil data pengurus", error: "Operasi gagal diproses." });
   }
 };
 
@@ -168,7 +103,7 @@ exports.getDaftarPenerima = async (req, res) => {
   } catch (error) {
     res.status(500).json({
       message: "Gagal mengambil data penerima bantuan.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -194,7 +129,7 @@ exports.getDaftarDonatur = async (req, res) => {
   } catch (error) {
     res
       .status(500)
-      .json({ message: "Gagal mengambil data donatur.", error: error.message });
+      .json({ message: "Gagal mengambil data donatur.", error: "Operasi gagal diproses." });
   }
 };
 
@@ -223,7 +158,7 @@ exports.getPenerimaBantuanPending = async (req, res) => {
   } catch (error) {
     res.status(500).json({
       message: "Gagal mengambil daftar penerima bantuan pending.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -243,7 +178,7 @@ exports.verifikasiPenerimaBantuan = async (req, res) => {
     const updatedProfil = await prisma.penerimaBantuan.update({
       where: { id: Number(id) },
       data: { status },
-      include: { user: true },
+      include: { user: { select: { id: true, nama: true, email: true, role: true } } },
     });
 
     res.json({
@@ -253,7 +188,7 @@ exports.verifikasiPenerimaBantuan = async (req, res) => {
   } catch (error) {
     res.status(500).json({
       message: "Gagal melakukan verifikasi penerima bantuan.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -264,7 +199,7 @@ exports.resetPasswordPengurus = async (req, res) => {
     const { id } = req.params;
     const { passwordBaru } = req.body;
 
-    if (!passwordBaru || passwordBaru.length < 6) {
+    if (typeof passwordBaru !== "string" || passwordBaru.length < 6 || Buffer.byteLength(passwordBaru) > 72) {
       return res.status(400).json({
         message: "Password baru minimal 6 karakter.",
       });
@@ -293,7 +228,7 @@ exports.resetPasswordPengurus = async (req, res) => {
   } catch (error) {
     res.status(500).json({
       message: "Gagal mereset password pengguna.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -303,12 +238,14 @@ exports.updateUser = async (req, res) => {
   try {
     const { id } = req.params;
     const { nama, email, alamat, noHp, alasan, role } = req.body;
-    const data = { nama, email };
+    let data;
+    try { data = { ...(nama !== undefined ? { nama: text(nama, "Nama") } : {}), ...(email !== undefined ? { email: validateEmail(email) } : {}) }; } catch (error) { return res.status(400).json({ message: error.message }); }
 
     // Jabatan hanya boleh diganti untuk akun pengurus, dan hanya ke role pengurus yang valid.
     const target = role === undefined ? null : await prisma.user.findUnique({ where: { id: Number(id) }, select: { role: true } });
     if (role !== undefined && !target) return res.status(404).json({ message: "Pengguna tidak ditemukan." });
     if (target && role !== target.role) {
+      if (!can(req.user?.role, "user.role.assign")) return res.status(403).json({ message: "Anda tidak dapat mengubah role pengguna." });
       if (!STAFF_ROLES.includes(target.role) || !ASSIGNABLE_STAFF_ROLES.includes(role)) {
         return res.status(400).json({ message: "Jabatan / role pengurus tidak valid." });
       }
@@ -321,6 +258,7 @@ exports.updateUser = async (req, res) => {
     const updatedUser = await prisma.user.update({
       where: { id: Number(id) },
       data,
+      select: { id: true, nama: true, email: true, role: true },
     });
 
     if (updatedUser.role === "PENERIMA_BANTUAN") {
@@ -341,7 +279,7 @@ exports.updateUser = async (req, res) => {
   } catch (error) {
     res.status(500).json({
       message: "Gagal memperbarui data pengguna.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -351,21 +289,30 @@ exports.hapusUser = async (req, res) => {
   try {
     const { id } = req.params;
 
-    // Hapus relasi profil Penerima Bantuan terlebih dahulu jika ada
-    await prisma.penerimaBantuan.deleteMany({
-      where: { userId: Number(id) },
-    });
-
-    // Hapus data User dari database
-    await prisma.user.delete({
-      where: { id: Number(id) },
-    });
+    const userId = Number(id);
+    if (!Number.isSafeInteger(userId) || userId <= 0) return res.status(400).json({ message: "ID pengguna tidak valid." });
+    if (userId === req.user.id) return res.status(403).json({ message: "Anda tidak dapat menghapus akun sendiri." });
+    try {
+      await prisma.$transaction(async (tx) => {
+        // Lock the account while checking history and deleting its optional profile.
+        await tx.$queryRaw`SELECT id FROM \`user\` WHERE id = ${userId} FOR UPDATE`;
+        const donations = await tx.donasi.count({ where: { donaturId: userId } });
+        const applications = await tx.pengajuanBantuan.count({ where: { userId } });
+        const distributions = await tx.penyaluranBantuan.count({ where: { penerima: { userId } } });
+        if (donations || applications || distributions) throw Object.assign(new Error("Pengguna memiliki riwayat transaksi/bantuan dan tidak dapat dihapus."), { historyConflict: true });
+        await tx.penerimaBantuan.deleteMany({ where: { userId } });
+        await tx.user.delete({ where: { id: userId } });
+      });
+    } catch (error) {
+      if (error.historyConflict || error.code === "P2003") return res.status(409).json({ message: "Pengguna memiliki riwayat transaksi/bantuan dan tidak dapat dihapus." });
+      throw error;
+    }
 
     res.json({ message: "Akun pengguna berhasil dihapus dari sistem!" });
   } catch (error) {
     res.status(500).json({
       message: "Gagal menghapus akun pengguna.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -404,7 +351,7 @@ exports.getSummaryKeuangan = async (req, res) => {
     res.status(500).json({
       success: false,
       message: "Gagal mengambil ringkasan keuangan.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -423,13 +370,15 @@ exports.buatPengajuan = async (req, res) => {
       return res.status(403).json({ message: "Hanya penerima bantuan yang dapat membuat pengajuan." });
     }
 
-    if (!judul || !deskripsi || !jumlahDiajukan) {
+    if (typeof judul !== "string" || !judul.trim() || judul.trim().length > 191 || typeof deskripsi !== "string" || !deskripsi.trim() || deskripsi.length > 10000) {
       return res.status(400).json({
         message: "Judul, deskripsi, dan jumlah yang diajukan wajib diisi.",
       });
     }
 
-    if (parseFloat(jumlahDiajukan) <= 0) {
+    let nominal;
+    try { nominal = positiveInteger(jumlahDiajukan, "Nominal pengajuan"); } catch (error) { return res.status(400).json({ message: error.message }); }
+    if (nominal <= 0) {
       return res.status(400).json({
         message: "Jumlah yang diajukan harus lebih dari 0.",
       });
@@ -449,9 +398,9 @@ exports.buatPengajuan = async (req, res) => {
       const pengajuan = await tx.pengajuanBantuan.create({
         data: {
           userId,
-          judul,
-          deskripsi,
-          jumlahDiajukan: parseFloat(jumlahDiajukan),
+          judul: judul.trim(),
+          deskripsi: deskripsi.trim(),
+          jumlahDiajukan: nominal,
           status: "MENUNGGU",
         },
         include: {
@@ -473,7 +422,7 @@ exports.buatPengajuan = async (req, res) => {
   } catch (error) {
     res.status(500).json({
       message: "Gagal membuat pengajuan bantuan.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -492,7 +441,7 @@ exports.getPengajuanSaya = async (req, res) => {
   } catch (error) {
     res.status(500).json({
       message: "Gagal mengambil data pengajuan.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -527,6 +476,7 @@ exports.getAllPengajuan = async (req, res) => {
   try {
     const { status } = req.query;
 
+    if (status && !["MENUNGGU", "DISETUJUI", "DITOLAK", "DIBATALKAN"].includes(status)) return res.status(400).json({ message: "Filter status tidak valid." });
     const where = status ? { status } : {};
 
     const pengajuanList = await prisma.pengajuanBantuan.findMany({
@@ -550,7 +500,7 @@ exports.getAllPengajuan = async (req, res) => {
   } catch (error) {
     res.status(500).json({
       message: "Gagal mengambil data pengajuan.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -560,6 +510,7 @@ exports.verifikasiPengajuan = async (req, res) => {
   try {
     const { id } = req.params;
     const { status, catatanAdmin } = req.body;
+    if (catatanAdmin != null && (typeof catatanAdmin !== "string" || catatanAdmin.length > 10000)) return res.status(400).json({ message: "Catatan maksimal 10000 karakter." });
 
     if (!["DISETUJUI", "DITOLAK"].includes(status)) {
       return res.status(400).json({
@@ -593,7 +544,7 @@ exports.verifikasiPengajuan = async (req, res) => {
   } catch (error) {
     res.status(500).json({
       message: "Gagal memverifikasi pengajuan bantuan.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -608,7 +559,7 @@ exports.updateProfilSendiri = async (req, res) => {
     const userId = req.user.id;
     const { nama, noHp, alamat } = req.body;
 
-    if (!nama) {
+    if (typeof nama !== "string" || !nama.trim() || nama.length > 191 || (noHp != null && (typeof noHp !== "string" || noHp.length > 191)) || (alamat != null && (typeof alamat !== "string" || alamat.length > 191))) {
       return res.status(400).json({ message: "Nama tidak boleh kosong." });
     }
 
@@ -633,7 +584,7 @@ exports.updateProfilSendiri = async (req, res) => {
   } catch (error) {
     res.status(500).json({
       message: "Gagal memperbarui profil.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -650,7 +601,7 @@ exports.gantiPasswordSendiri = async (req, res) => {
       });
     }
 
-    if (passwordBaru.length < 6) {
+    if (typeof passwordBaru !== "string" || passwordBaru.length < 6 || Buffer.byteLength(passwordBaru) > 72) {
       return res.status(400).json({
         message: "Password baru minimal 6 karakter.",
       });
@@ -678,7 +629,7 @@ exports.gantiPasswordSendiri = async (req, res) => {
   } catch (error) {
     res.status(500).json({
       message: "Gagal mengganti password.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -697,6 +648,7 @@ exports.getProfilSendiri = async (req, res) => {
         noHp: true,
         alamat: true,
         role: true,
+        fotoProfil: true,
 
         createdAt: true,
         penerimaBantuan: {
@@ -715,18 +667,8 @@ exports.getProfilSendiri = async (req, res) => {
     });
 
     if (user) {
-      try {
-        await prisma.$executeRawUnsafe(
-          "ALTER TABLE `user` ADD COLUMN `fotoProfil` TEXT NULL",
-        ).catch(() => {});
-        const raw = await prisma.$queryRawUnsafe(
-          "SELECT fotoProfil FROM `user` WHERE id = ? LIMIT 1",
-          userId,
-        );
-        user.fotoProfil = raw && raw[0] ? raw[0].fotoProfil : null;
-      } catch (_) {
-        user.fotoProfil = null;
-      }
+      user.permissions = Object.keys(PERMISSION_ROLES).filter((permission) => can(user.role, permission));
+
     }
 
     res.status(200).json({ data: user });
@@ -734,190 +676,34 @@ exports.getProfilSendiri = async (req, res) => {
     console.error("Error getProfilSendiri:", error);
     res.status(500).json({
       message: "Gagal mengambil data profil.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
 
-// 18. Upload dan Perbarui Foto Profil Pengguna
+// 18. Avatar operations use the existing schema, never runtime DDL.
+const profileFields = { id: true, nama: true, email: true, noHp: true, alamat: true, role: true, fotoProfil: true };
 exports.uploadFotoProfil = async (req, res) => {
+  let file;
   try {
-    const userId = req.user.id;
-    const { fotoProfil } = req.body;
-
-    if (!fotoProfil) {
-      return res
-        .status(400)
-        .json({ message: "Data foto profil tidak ditemukan." });
-    }
-
-    // Pastikan kolom fotoProfil ada di tabel user
-    await prisma.$executeRawUnsafe(
-      "ALTER TABLE `user` ADD COLUMN `fotoProfil` TEXT NULL",
-    ).catch(() => {});
-
-    // Ambil data avatar lama untuk dihapus secara bersih
-    let oldAvatar = null;
-    try {
-      const rawOld = await prisma.$queryRawUnsafe(
-        "SELECT fotoProfil FROM `user` WHERE id = ? LIMIT 1",
-        userId,
-      );
-      oldAvatar = rawOld && rawOld[0] ? rawOld[0].fotoProfil : null;
-    } catch (_) {}
-
-    const newPath = simpanAvatarFile(userId, fotoProfil);
-
-    // Update fotoProfil via Raw SQL (bebas error dari Prisma client cache)
-    await prisma.$executeRawUnsafe(
-      "UPDATE `user` SET `fotoProfil` = ? WHERE `id` = ?",
-      newPath,
-      userId,
-    );
-
-    const updated = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        nama: true,
-        email: true,
-        noHp: true,
-        alamat: true,
-        role: true,
-      },
-    });
-
-    if (updated) {
-      updated.fotoProfil = newPath;
-    }
-
-    // Bersihkan file avatar fisik lama jika tersimpan di uploads/avatars/
-    if (oldAvatar && oldAvatar.startsWith("/uploads/avatars/")) {
-      const oldFilePath = getUploadFilePath("avatars", path.basename(oldAvatar));
-      if (fs.existsSync(oldFilePath)) {
-        try {
-          fs.unlinkSync(oldFilePath);
-        } catch (unlinkErr) {
-          console.warn("Gagal menghapus file avatar lama:", unlinkErr.message);
-        }
-      }
-    }
-
-    res.status(200).json({
-      message: "Foto profil berhasil diperbarui!",
-      data: updated,
-    });
+    const user = await prisma.user.findUnique({ where: { id: req.user.id }, select: { fotoProfil: true } });
+    if (!user) return res.status(401).json({ message: 'Akun tidak tersedia.' });
+    file = await saveImage(req.body.fotoProfil, 'avatars', `avatar-${req.user.id}`, 2 * 1024 * 1024);
+    const updated = await prisma.user.update({ where: { id: req.user.id }, data: { fotoProfil: file }, select: profileFields });
+    file = null;
+    await removeImage(user.fotoProfil, 'avatars');
+    return res.json({ message: 'Foto profil berhasil diperbarui!', data: updated });
   } catch (error) {
-    console.error("Error uploadFotoProfil:", error);
-    res.status(400).json({
-      message: error.message || "Gagal mengunggah foto profil.",
-    });
+    await removeImage(file, 'avatars');
+    return res.status(error.status === 400 ? 400 : 500).json({ message: error.status === 400 ? error.message : 'Gagal memperbarui foto profil.' });
   }
 };
-
-// 19. Hapus Foto Profil Pengguna (Reset ke Default)
 exports.hapusFotoProfil = async (req, res) => {
   try {
-    const userId = req.user.id;
-
-    // Pastikan kolom fotoProfil ada di tabel user
-    await prisma.$executeRawUnsafe(
-      "ALTER TABLE `user` ADD COLUMN `fotoProfil` TEXT NULL",
-    ).catch(() => {});
-
-    let oldAvatar = null;
-    try {
-      const rawOld = await prisma.$queryRawUnsafe(
-        "SELECT fotoProfil FROM `user` WHERE id = ? LIMIT 1",
-        userId,
-      );
-      oldAvatar = rawOld && rawOld[0] ? rawOld[0].fotoProfil : null;
-    } catch (_) {}
-
-    if (oldAvatar && oldAvatar.startsWith("/uploads/avatars/")) {
-      const filePath = getUploadFilePath("avatars", path.basename(oldAvatar));
-      if (fs.existsSync(filePath)) {
-        try {
-          fs.unlinkSync(filePath);
-        } catch (err) {
-          console.warn("Gagal menghapus file avatar:", err.message);
-        }
-      }
-    }
-
-    await prisma.$executeRawUnsafe(
-      "UPDATE `user` SET `fotoProfil` = NULL WHERE `id` = ?",
-      userId,
-    );
-
-    const updated = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        nama: true,
-        email: true,
-        noHp: true,
-        alamat: true,
-        role: true,
-      },
-    });
-
-    if (updated) {
-      updated.fotoProfil = null;
-    }
-
-    res.status(200).json({
-      message: "Foto profil berhasil dihapus.",
-      data: updated,
-    });
-  } catch (error) {
-    console.error("Error hapusFotoProfil:", error);
-    res.status(500).json({
-      message: "Gagal menghapus foto profil.",
-      error: error.message,
-    });
-  }
+    const user = await prisma.user.findUnique({ where: { id: req.user.id }, select: { fotoProfil: true } });
+    if (!user) return res.status(401).json({ message: 'Akun tidak tersedia.' });
+    const updated = await prisma.user.update({ where: { id: req.user.id }, data: { fotoProfil: null }, select: profileFields });
+    await removeImage(user.fotoProfil, 'avatars');
+    return res.json({ message: 'Foto profil berhasil dihapus.', data: updated });
+  } catch { return res.status(500).json({ message: 'Gagal menghapus foto profil.' }); }
 };
-
-// Akhir controller admin & profil
-module.exports = exports;
-const _unusedGetProfil = async (req, res) => {
-  try {
-    const userId = req.user.id;
-
-    const user = await prisma.user.findUnique({
-      where: { id: userId },
-      select: {
-        id: true,
-        nama: true,
-        email: true,
-        noHp: true,
-        alamat: true,
-        role: true,
-
-        createdAt: true,
-
-        penerimaBantuan: {
-          select: {
-            alamat: true,
-            noHp: true,
-            alasan: true,
-            status: true,
-          },
-        },
-        pengajuanBantuan: {
-          orderBy: { createdAt: "desc" },
-          take: 5,
-        },
-      },
-    });
-
-    res.status(200).json({ data: user });
-  } catch (error) {
-    res.status(500).json({
-      message: "Gagal mengambil data profil.",
-      error: error.message,
-    });
-  }
-};
-

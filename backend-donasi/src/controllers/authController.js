@@ -1,3 +1,5 @@
+const { email: validateEmail } = require("../validation");
+const { PERMISSION_ROLES, can } = require("../roles");
 const prisma = require("../db");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
@@ -11,12 +13,14 @@ const passwordFingerprint = (passwordHash) =>
 // 1. REGISTRASI
 exports.register = async (req, res) => {
   try {
-    const { nama, email, password, role, alamat, noHp, alasan } = req.body;
+    const { nama, email: rawEmail, password, role, alamat, noHp, alasan } = req.body;
+    let email;
+    try { email = validateEmail(rawEmail); } catch (error) { return res.status(400).json({ message: error.message }); }
 
     if (!["DONATUR", "PENERIMA_BANTUAN"].includes(role || "DONATUR")) {
       return res.status(400).json({ message: "Peran pendaftaran tidak valid." });
     }
-    if (typeof nama !== "string" || !nama.trim() || typeof email !== "string" || !email.trim() || typeof password !== "string" || password.length < 6) {
+    if (typeof nama !== "string" || !nama.trim() || typeof email !== "string" || !email.trim() || typeof password !== "string" || password.length < 6 || Buffer.byteLength(password) > 72 || nama.trim().length > 191) {
       return res.status(400).json({ message: "Nama, email, dan password minimal 6 karakter wajib diisi." });
     }
 
@@ -80,7 +84,7 @@ exports.register = async (req, res) => {
     console.error("Error Register:", error);
     res.status(500).json({
       message: "Gagal melakukan pendaftaran.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };
@@ -88,7 +92,10 @@ exports.register = async (req, res) => {
 // 2. LOGIN (Urutan Pengecekan Ditolak Diperbaiki)
 exports.login = async (req, res) => {
   try {
-    const { email, password } = req.body;
+    const { password } = req.body;
+    let email;
+    try { email = validateEmail(req.body.email); } catch (error) { return res.status(400).json({ message: error.message }); }
+    if (typeof password !== "string" || !password || Buffer.byteLength(password) > 72) return res.status(400).json({ message: "Password tidak valid (maksimal 72 byte)." });
 
     const user = await prisma.user.findUnique({
       where: { email },
@@ -104,12 +111,12 @@ exports.login = async (req, res) => {
     });
 
     if (!user) {
-      return res.status(404).json({ message: "Email tidak ditemukan!" });
+      return res.status(401).json({ message: "Email atau password tidak sesuai." });
     }
 
     const isPasswordValid = await bcrypt.compare(password, user.password);
     if (!isPasswordValid) {
-      return res.status(401).json({ message: "Password salah!" });
+      return res.status(401).json({ message: "Email atau password tidak sesuai." });
     }
 
     // 🔴 PROTEKSI & PERBAIKAN: Cek Verifikasi khusus PENERIMA_BANTUAN
@@ -144,7 +151,7 @@ exports.login = async (req, res) => {
     }
 
     const token = jwt.sign(
-      { id: user.id, role: user.role, nama: user.nama },
+      { id: user.id, role: user.role, nama: user.nama, sessionFingerprint: passwordFingerprint(user.password) },
       secretKey,
       { expiresIn: "1d" },
     );
@@ -158,13 +165,14 @@ exports.login = async (req, res) => {
         email: user.email,
         role: user.role,
         fotoProfil: null,
+        permissions: Object.keys(PERMISSION_ROLES).filter((permission) => can(user.role, permission)),
       },
     });
   } catch (error) {
     console.error("Error Login:", error);
     res
       .status(500)
-      .json({ message: "Terjadi kesalahan saat login.", error: error.message });
+      .json({ message: "Terjadi kesalahan saat login.", error: "Operasi gagal diproses." });
   }
 };
 
@@ -226,7 +234,7 @@ exports.resetPasswordWithToken = async (req, res) => {
         .json({ message: "Token dan password baru wajib diisi." });
     }
 
-    if (passwordBaru.length < 6) {
+    if (typeof passwordBaru !== "string" || passwordBaru.length < 6 || Buffer.byteLength(passwordBaru) > 72) {
       return res
         .status(400)
         .json({ message: "Password baru minimal 6 karakter." });
@@ -239,7 +247,7 @@ exports.resetPasswordWithToken = async (req, res) => {
 
     let decoded;
     try {
-      decoded = jwt.verify(token, secretKey);
+      decoded = jwt.verify(token, secretKey, { algorithms: ["HS256"] });
       if (decoded.purpose !== "password-reset" || !Number.isSafeInteger(decoded.id) || !decoded.passwordFingerprint) {
         throw new Error("Token bukan untuk reset password.");
       }
@@ -270,7 +278,7 @@ exports.resetPasswordWithToken = async (req, res) => {
     console.error("Error Reset Password:", error);
     res.status(500).json({
       message: "Gagal memperbarui password.",
-      error: error.message,
+      error: "Operasi gagal diproses.",
     });
   }
 };

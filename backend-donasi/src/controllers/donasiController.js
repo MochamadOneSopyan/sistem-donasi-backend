@@ -3,6 +3,8 @@ const PDFDocument = require("pdfkit");
 const ExcelJS = require("exceljs");
 const jwt = require("jsonwebtoken");
 const fs = require("fs");
+const { saveImage, removeImage } = require("../services/imageData");
+const { positiveInteger, text } = require("../validation");
 const path = require("path");
 const { getUploadsDir, getUploadFilePath } = require("../uploadPaths");
 const { getSixMonthStart, summarizeSixMonths } = require("../utils/donationTrend");
@@ -25,30 +27,25 @@ function donationResponse(res, donation, statusCode = 201) {
   });
 }
 
-// Helper simpan file bukti dari base64 ke folder uploads/bukti
-function simpanFileBukti(dataUrl) {
-  try {
-    if (!dataUrl || typeof dataUrl !== "string") return null;
-    const matches = dataUrl.match(/^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/);
-    if (!matches) return null;
-    const ext = matches[1] === "jpeg" ? "jpg" : matches[1];
-    const buffer = Buffer.from(matches[2], "base64");
-    if (!buffer.length || buffer.length > 10 * 1024 * 1024) return null;
-
-    const uploadDir = path.join(getUploadsDir(), "bukti");
-    if (!fs.existsSync(uploadDir)) {
-      fs.mkdirSync(uploadDir, { recursive: true });
-    }
-
-    const filename = `bukti-${Date.now()}-${Math.floor(Math.random() * 10000)}.${ext}`;
-    fs.writeFileSync(path.join(uploadDir, filename), buffer);
-
-    return `/uploads/bukti/${filename}`;
-  } catch (err) {
-    console.error("Gagal menyimpan file bukti:", err);
-    return null;
-  }
+// Account identity is resolved by middleware; proof capabilities authorize anonymous records only.
+function ownsDonation(req, donation) {
+  return donation.donaturId != null && req.user?.id === donation.donaturId && can(req.user.role, "donation.view");
 }
+function hasAnonymousProof(req, donation) {
+  if (donation.donaturId != null) return false;
+  try {
+    const proof = jwt.verify(req.headers?.["x-donation-proof-token"], process.env.JWT_SECRET, { algorithms: ["HS256"] });
+    return proof.purpose === "donation-proof" && proof.donationId === donation.id;
+  } catch { return false; }
+}
+function replayDonation(req, res, donation) {
+  if (!ownsDonation(req, donation) && !hasAnonymousProof(req, donation)) {
+    return res.status(req.user ? 403 : 401).json({ message: "Bukti kepemilikan transaksi diperlukan." });
+  }
+  return donationResponse(res, donation, 200);
+}
+
+const simpanFileBukti = dataUrl => saveImage(dataUrl, 'bukti', 'bukti', 10 * 1024 * 1024);
 
 // ==========================================
 // MODUL DONATUR
@@ -58,10 +55,13 @@ function simpanFileBukti(dataUrl) {
 // BUG FIX: Donasi disimpan dengan status PENDING dulu.
 // Saldo program HANYA bertambah saat admin verifikasi donasi menjadi BERHASIL.
 exports.createDonasi = async (req, res) => {
+  let savedProof;
   try {
+    if (req.user && !can(req.user.role, "donation.create")) return res.status(403).json({ message: "Role Anda tidak dapat membuat donasi." });
     const { programId, jumlah, metodePembayaran, requestId } = req.body;
-    const validProgramId = Number(programId);
-    const validAmount = Number(jumlah);
+    const validProgramId = positiveInteger(programId, "Program");
+    const validAmount = positiveInteger(jumlah, "Nominal donasi");
+    if (metodePembayaran !== undefined && !["QRIS", "TRANSFER_BANK"].includes(metodePembayaran)) return res.status(400).json({ message: "Metode pembayaran tidak valid." });
 
     if (!Number.isSafeInteger(validProgramId) || validProgramId <= 0 || !Number.isSafeInteger(validAmount) || validAmount < 10000 || validAmount > 1000000000) {
       return res
@@ -81,7 +81,7 @@ exports.createDonasi = async (req, res) => {
         if (existing.programId !== validProgramId || Number(existing.jumlah) !== validAmount) {
           return res.status(409).json({ message: "ID permintaan sudah digunakan untuk donasi berbeda." });
         }
-        return donationResponse(res, existing, 200);
+        return replayDonation(req, res, existing);
       }
     }
 
@@ -93,56 +93,42 @@ exports.createDonasi = async (req, res) => {
       ...(requestId ? { requestId } : {}),
     };
 
-    // Ambil donaturId dari token Authorization jika ada
-    if (req.headers && req.headers.authorization) {
-      try {
-        const authHeader = req.headers.authorization;
-        const token = authHeader.startsWith("Bearer ")
-          ? authHeader.split(" ")[1]
-          : authHeader;
-        if (token && process.env.JWT_SECRET) {
-          const decoded = jwt.verify(token, process.env.JWT_SECRET);
-          if (decoded && decoded.id) {
-            payloadDonasi.donaturId = decoded.id;
-          }
-        }
-      } catch (errJwt) {
-        // Token tidak valid/kedaluwarsa, lanjut sebagai donasi publik/anonim
-      }
-    }
-
-    if (!payloadDonasi.donaturId && req.user && req.user.id) {
-      payloadDonasi.donaturId = req.user.id;
-    }
+    if (req.user) payloadDonasi.donaturId = req.user.id;
 
     if (req.body.buktiPembayaran) {
-      const savedPath = simpanFileBukti(req.body.buktiPembayaran);
+      const savedPath = await simpanFileBukti(req.body.buktiPembayaran);
+      savedProof = savedPath;
       if (savedPath) {
         payloadDonasi.buktiPembayaran = savedPath;
       }
     }
 
-    const donasi = await prisma.donasi.create({
-      data: payloadDonasi,
-      include: donationInclude,
+    const donasi = await prisma.$transaction(async tx => {
+      const programs = await tx.$queryRaw`SELECT id FROM \`programdonasi\` WHERE id = ${validProgramId} FOR UPDATE`;
+      if (!programs.length) throw Object.assign(new Error('Program donasi tidak ditemukan.'), { status: 404 });
+      return tx.donasi.create({ data: payloadDonasi, include: donationInclude });
     });
 
     return donationResponse(res, donasi);
   } catch (error) {
+    await removeImage(savedProof, "bukti");
+    if ([400, 404].includes(error.status)) return res.status(error.status).json({ message: error.message });
+    if (error.code === "P2003") return res.status(400).json({ message: "Program donasi tidak ditemukan." });
     if (error.code === "P2002" && req.body?.requestId) {
       const existing = await prisma.donasi.findUnique({ where: { requestId: req.body.requestId }, include: donationInclude });
       if (existing && existing.programId === Number(req.body.programId) && Number(existing.jumlah) === Number(req.body.jumlah)) {
-        return donationResponse(res, existing, 200);
+        return replayDonation(req, res, existing);
       }
       return res.status(409).json({ message: "ID permintaan sudah digunakan untuk donasi berbeda." });
     }
     console.error("Error createDonasi:", error);
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: "Operasi gagal diproses." });
   }
 };
 
 // 1b. Donatur / Admin Mengunggah Bukti Pembayaran untuk Donasi yang Sudah Ada
 exports.uploadBuktiDonasi = async (req, res) => {
+  let savedProof;
   try {
     const id = Number(req.params.id);
     const { buktiPembayaran } = req.body;
@@ -165,53 +151,42 @@ exports.uploadBuktiDonasi = async (req, res) => {
       return res.status(404).json({ message: "Data donasi tidak ditemukan." });
     }
 
-    let authorized = false;
-    let isAdmin = false;
-    try {
-      const proofToken = req.headers["x-donation-proof-token"];
-      if (proofToken) {
-        const proof = jwt.verify(proofToken, process.env.JWT_SECRET);
-        authorized = proof.purpose === "donation-proof" && proof.donationId === id;
-      }
-    } catch { /* Invalid proof token; a valid account token may still authorize. */ }
-    try {
-      const bearer = req.headers.authorization?.replace(/^Bearer\s+/i, "");
-      if (bearer) {
-        const account = jwt.verify(bearer, process.env.JWT_SECRET);
-        isAdmin = can(account.role, "VERIFIKASI_DONASI");
-        authorized ||= isAdmin || (donasi.donaturId != null && account.id === donasi.donaturId);
-      }
-    } catch { /* Invalid account token. */ }
-    if (!authorized) {
-      return res.status(403).json({ message: "Anda tidak memiliki akses untuk mengunggah bukti donasi ini." });
-    }
+    const isAdmin = can(req.user?.role, "donation.proof.manage");
+    const authorized = isAdmin || (ownsDonation(req, donasi) && can(req.user.role, "donation.proof.upload")) || hasAnonymousProof(req, donasi);
+    if (!authorized) return res.status(req.user ? 403 : 401).json({ message: "Anda tidak memiliki akses untuk mengunggah bukti donasi ini." });
     if (donasi.status !== "PENDING" && !isAdmin) {
       return res.status(409).json({ message: "Bukti donasi yang sudah diverifikasi tidak dapat diubah." });
     }
 
-    const savedPath = simpanFileBukti(buktiPembayaran);
+    const savedPath = await simpanFileBukti(buktiPembayaran);
+    savedProof = savedPath;
     if (!savedPath) {
       return res
         .status(400)
         .json({ message: "Gagal memproses file gambar bukti pembayaran." });
     }
 
-    const updated = await prisma.donasi.update({
-      where: { id },
+    const changed = await prisma.donasi.updateMany({
+      where: { id, ...(isAdmin ? {} : { status: "PENDING" }) },
       data: { buktiPembayaran: savedPath },
-      include: {
-        donatur: { select: { id: true, nama: true, email: true } },
-        program: { select: { id: true, judul: true } },
-      },
     });
+    if (changed.count !== 1) {
+      await removeImage(savedProof, 'bukti');
+      return res.status(409).json({ message: "Donasi sudah diproses; bukti tidak dapat diubah." });
+    }
+    savedProof = null; // The new file is now referenced by a committed record.
+    await removeImage(donasi.buktiPembayaran, 'bukti');
+    const updated = await prisma.donasi.findUnique({ where: { id }, include: donationInclude });
 
     res.status(200).json({
       message: "Bukti pembayaran berhasil disimpan ke database yayasan!",
       data: updated,
     });
   } catch (error) {
+    await removeImage(savedProof, "bukti");
+    if (error.status === 400) return res.status(400).json({ message: error.message });
     console.error("Error uploadBuktiDonasi:", error);
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: "Operasi gagal diproses." });
   }
 };
 
@@ -221,7 +196,7 @@ exports.getBuktiDonasi = async (req, res) => {
     if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ message: "ID donasi tidak valid." });
     const donation = await prisma.donasi.findUnique({ where: { id }, select: { donaturId: true, buktiPembayaran: true } });
     if (!donation) return res.status(404).json({ message: "Donasi tidak ditemukan." });
-    if (!can(req.user.role, "LIHAT_DONASI") && (donation.donaturId == null || donation.donaturId !== req.user.id)) {
+    if (!(can(req.user.role, "summary.view") && can(req.user.role, "donation.view")) && !ownsDonation(req, donation)) {
       return res.status(403).json({ message: "Anda tidak memiliki akses ke bukti ini." });
     }
     const file = donation.buktiPembayaran;
@@ -302,7 +277,7 @@ exports.verifikasiDonasi = async (req, res) => {
     });
   } catch (error) {
     console.error("Error verifikasiDonasi:", error);
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: "Operasi gagal diproses." });
   }
 };
 
@@ -323,7 +298,7 @@ exports.getRiwayatDonatur = async (req, res) => {
 
     res.status(200).json({ data: riwayat });
   } catch (error) {
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: "Operasi gagal diproses." });
   }
 };
 
@@ -430,7 +405,7 @@ exports.getLaporanTransparansi = async (req, res) => {
     });
   } catch (error) {
     console.error("Error getLaporanTransparansi:", error);
-    res.status(500).json({ success: false, error: error.message });
+    res.status(500).json({ success: false, error: "Operasi gagal diproses." });
   }
 };
 
@@ -441,35 +416,21 @@ exports.getLaporanTransparansi = async (req, res) => {
 // 5. Pengurus Menyalurkan Bantuan ke Penerima
 exports.createPenyaluran = async (req, res) => {
   try {
-    const { programId, penerimaId, jumlah, jumlahBantuan, keterangan } =
-      req.body;
-
-    const nominalBantuan = parseFloat(jumlahBantuan || jumlah);
-
-    if (!programId || !penerimaId || !nominalBantuan) {
-      return res.status(400).json({
-        message: "Program, Penerima Bantuan, dan Nominal Wajib diisi!",
-      });
-    }
-
-    let validPenerimaId = parseInt(penerimaId);
-    const profilPenerima = await prisma.penerimaBantuan.findFirst({
-      where: {
-        OR: [{ id: validPenerimaId }, { userId: validPenerimaId }],
-      },
-    });
-
-    if (profilPenerima) {
-      validPenerimaId = profilPenerima.id;
-    }
-
-    const penyaluran = await prisma.penyaluranBantuan.create({
-      data: {
-        programId: parseInt(programId),
-        penerimaId: validPenerimaId,
-        jumlahBantuan: nominalBantuan,
-        keterangan: keterangan || "Penyaluran Bantuan",
-      },
+    const { programId, penerimaId, jumlah, jumlahBantuan, keterangan } = req.body;
+    const validProgramId = positiveInteger(programId, 'Program');
+    const validPenerimaId = positiveInteger(penerimaId, 'Penerima');
+    const nominalBantuan = positiveInteger(jumlahBantuan ?? jumlah, 'Jumlah bantuan');
+    const description = keterangan === undefined ? 'Penyaluran Bantuan' : text(keterangan, 'Keterangan', 191);
+    // penerimaId is the profile PK used by the form, never an ambiguous userId.
+    const penyaluran = await prisma.$transaction(async tx => {
+      const programs = await tx.$queryRaw`SELECT id FROM \`programdonasi\` WHERE id = ${validProgramId} FOR UPDATE`;
+      if (!programs.length) throw Object.assign(new Error('Program tidak ditemukan.'), { status: 404 });
+      const recipients = await tx.$queryRaw`SELECT id, status FROM \`penerimabantuan\` WHERE id = ${validPenerimaId} FOR UPDATE`;
+      if (!recipients.length) throw Object.assign(new Error('Penerima tidak ditemukan.'), { status: 404 });
+      if (recipients[0].status !== 'DISETUJUI') throw Object.assign(new Error('Akun penerima belum disetujui.'), { status: 409 });
+      const program = await tx.programDonasi.findUnique({ where: { id: validProgramId }, select: { id: true } });
+      if (!program) throw Object.assign(new Error('Program tidak ditemukan.'), { status: 404 });
+      return tx.penyaluranBantuan.create({ data: { programId: validProgramId, penerimaId: validPenerimaId, jumlahBantuan: nominalBantuan, keterangan: description } });
     });
 
     res.status(201).json({
@@ -477,8 +438,9 @@ exports.createPenyaluran = async (req, res) => {
       data: penyaluran,
     });
   } catch (error) {
+    if ([400, 404, 409].includes(error.status)) return res.status(error.status).json({ message: error.message });
     console.error("Error createPenyaluran:", error);
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: "Operasi gagal diproses." });
   }
 };
 
@@ -507,7 +469,7 @@ exports.getPenyaluranSaya = async (req, res) => {
     res.status(200).json({ data: riwayat });
   } catch (error) {
     console.error("Error getPenyaluranSaya:", error);
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: "Operasi gagal diproses." });
   }
 };
 
@@ -516,8 +478,8 @@ exports.exportPDF = async (req, res) => {
   try {
     const penyaluranList = await prisma.penyaluranBantuan.findMany({
       include: {
-        program: true,
-        penerima: { include: { user: true } },
+        program: { select: { judul: true } },
+        penerima: { select: { user: { select: { nama: true } } } },
       },
       orderBy: { id: "desc" },
     });
@@ -561,7 +523,7 @@ exports.exportPDF = async (req, res) => {
     doc.end();
   } catch (error) {
     console.error("Error exportPDF:", error);
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: "Operasi gagal diproses." });
   }
 };
 
@@ -570,8 +532,8 @@ exports.exportExcel = async (req, res) => {
   try {
     const penyaluranList = await prisma.penyaluranBantuan.findMany({
       include: {
-        program: true,
-        penerima: { include: { user: true } },
+        program: { select: { judul: true } },
+        penerima: { select: { user: { select: { nama: true } } } },
       },
       orderBy: { id: "desc" },
     });
@@ -615,7 +577,7 @@ exports.exportExcel = async (req, res) => {
     res.end();
   } catch (error) {
     console.error("Error exportExcel:", error);
-    res.status(500).json({ error: error.message });
+    res.status(500).json({ error: "Operasi gagal diproses." });
   }
 };
 
@@ -650,6 +612,6 @@ exports.getAllDonasi = async (req, res) => {
     });
   } catch (error) {
     console.error("Error getAllDonasi:", error);
-    res.status(500).json({ success: false, error: error.message });
+    res.status(500).json({ success: false, error: "Operasi gagal diproses." });
   }
 };

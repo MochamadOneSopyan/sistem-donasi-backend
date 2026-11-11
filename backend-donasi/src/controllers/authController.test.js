@@ -102,3 +102,29 @@ test("tautan pemulihan hanya dikirim lewat email dan tidak dapat dipakai dua kal
     }
   }
 });
+
+test('successful login for all 13 roles preserves bcrypt and issues account JWT only', async () => {
+  const { ALL_ROLES } = require('../roles');
+  const bcrypt = require('bcryptjs');
+  const previousSecret = process.env.JWT_SECRET;
+  process.env.JWT_SECRET = 'login-matrix-test-secret';
+  const password = 'test-only-random-passphrase';
+  const hash = await bcrypt.hash(password, 10);
+  let role;
+  const db = { user: { findUnique: async () => ({ id: 17, nama: 'Test', email: 'test@example.invalid', role, password: hash, penerimaBantuan: { status: 'DISETUJUI' } }) } };
+  try {
+    await withController(db, async () => {}, async controller => {
+      for (role of ALL_ROLES) {
+        const res = response();
+        await controller.login({ body: { email: 'test@example.invalid', password } }, res);
+        assert.equal(res.statusCode, 200, role);
+        assert.equal(res.body.user.role, role);
+        assert.equal(res.body.user.password, undefined);
+        assert.ok(Array.isArray(res.body.user.permissions));
+        const decoded = jwt.verify(res.body.token, process.env.JWT_SECRET);
+        assert.equal(decoded.id, 17); assert.equal(decoded.role, role); assert.equal(decoded.purpose, undefined);
+        assert.equal(decoded.exp - decoded.iat, 86400);
+      }
+    });
+  } finally { if (previousSecret === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = previousSecret; }
+});

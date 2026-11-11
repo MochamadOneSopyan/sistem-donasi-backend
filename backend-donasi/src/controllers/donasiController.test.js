@@ -29,12 +29,14 @@ test("permintaan donasi berulang memakai transaksi yang sama tanpa menaikkan sal
     findUnique: async ({ where }) => stored?.requestId === where.requestId ? stored : null,
     create: async ({ data }) => { creates++; stored = { id: 21, ...data }; return stored; },
   } };
+  db.$transaction = async fn => fn({ ...db, $queryRaw: async () => [{ id: 3 }] });
   await withController(db, async (controller) => {
     const requestId = "123e4567-e89b-42d3-a456-426614174000";
     const req = { body: { programId: 3, jumlah: 20000, requestId }, headers: {} };
     const first = response();
     const second = response();
     await controller.createDonasi(req, first);
+    req.headers["x-donation-proof-token"] = first.body.proofToken;
     await controller.createDonasi(req, second);
     assert.equal(first.statusCode, 201);
     assert.equal(second.statusCode, 200);
@@ -108,4 +110,50 @@ test("bukti pembayaran hanya dapat dibaca pemilik akun atau pengurus", async () 
     assert.match(owner.file, /uploads\/bukti\/bukti-1234-1\.jpg$/);
     assert.equal(owner.headers["Cache-Control"], "private, no-store");
   });
+});
+
+test('requestId alone cannot disclose another donation or mint its proof capability', async () => {
+  const stored = { id: 21, programId: 3, jumlah: 20000, donaturId: 4 };
+  await withController({ donasi: { findUnique: async () => stored } }, async controller => {
+    for (const user of [undefined, { id: 5, role: 'DONATUR' }]) {
+      const res = response();
+      await controller.createDonasi({ body: { programId: 3, jumlah: 20000, requestId: '123e4567-e89b-42d3-a456-426614174000' }, headers: {}, user }, res);
+      assert.equal(res.statusCode, user ? 403 : 401);
+      assert.equal(res.body.data, undefined); assert.equal(res.body.proofToken, undefined);
+    }
+  });
+});
+
+test('anonymous proof cannot replace ownership of an account donation', async () => {
+  const jwt = require('jsonwebtoken');
+  await withController({ donasi: { findUnique: async () => ({ id: 21, donaturId: 4, status: 'PENDING' }) } }, async controller => {
+    const proof = jwt.sign({ purpose: 'donation-proof', donationId: 21 }, process.env.JWT_SECRET);
+    const res = response();
+    await controller.uploadBuktiDonasi({ params: { id: '21' }, body: { buktiPembayaran: 'not-written' }, headers: { 'x-donation-proof-token': proof }, user: { id: 5, role: 'DONATUR' } }, res);
+    assert.equal(res.statusCode, 403);
+  });
+});
+
+test('distribution rejects malformed amounts before accessing database', async () => {
+  await withController({}, async controller => {
+    for (const jumlah of [-10, 0, '500x', 'Infinity', [], 12.5]) {
+      const res=response(); await controller.createPenyaluran({body:{programId:1,penerimaId:2,jumlah}},res); assert.equal(res.statusCode,400);
+    }
+  });
+});
+
+test('distribution uses profile PK exclusively and requires approved recipient and existing program', async () => {
+  let status='DISETUJUI'; let program={id:1};let saved;
+  const tx={ $queryRaw: async (strings,...ids)=>{if(strings.join('').includes('penerimabantuan')){assert.equal(ids[0],2);return[{id:2,status}];}return [{id:1}];}, programDonasi:{findUnique:async()=>program},penyaluranBantuan:{create:async({data})=>{saved=data;return{id:3,...data};}} };
+  await withController({$transaction:async fn=>fn(tx)},async controller=>{
+    const req={body:{programId:1,penerimaId:2,jumlah:50000,keterangan:'Bantuan pangan'}};
+    const ok=response();await controller.createPenyaluran(req,ok);assert.equal(ok.statusCode,201);assert.equal(saved.penerimaId,2);assert.equal(saved.jumlahBantuan,50000);
+    status='VERIFIKASI';const pending=response();await controller.createPenyaluran(req,pending);assert.equal(pending.statusCode,409);
+    status='DISETUJUI';program=null;const missing=response();await controller.createPenyaluran(req,missing);assert.equal(missing.statusCode,404);
+  });
+});
+
+test('donation cannot create an orphan when its program is missing',async()=>{
+ const db={$transaction:async fn=>fn({$queryRaw:async()=>[],donasi:{create:async()=>assert.fail('orphan write')}})};
+ await withController(db,async controller=>{const res=response();await controller.createDonasi({headers:{},body:{programId:99,jumlah:20000}},res);assert.equal(res.statusCode,404);});
 });

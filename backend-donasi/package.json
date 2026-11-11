@@ -9,7 +9,8 @@
     "seed:roles": "node scripts/seedRoleAccounts.js",
     "test": "node --test",
     "build": "echo 'No build step required'",
-    "postinstall": "node node_modules/prisma/build/index.js generate"
+    "postinstall": "node node_modules/prisma/build/index.js generate",
+    "check:readiness": "node scripts/checkReadiness.js"
   },
   "keywords": [],
   "author": "",

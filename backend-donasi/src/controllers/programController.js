@@ -1,6 +1,5 @@
 const prisma = require("../db");
-const jwt = require("jsonwebtoken");
-const { isStaff } = require("../roles");
+const { can } = require("../roles");
 const { uploadProgramImage, deleteProgramImage, isManagedProgramImage, assertProgramImageStorageReady } = require("../services/programImageStorage");
 
 function programId(value) {
@@ -13,12 +12,12 @@ function programFields(body, requireAll = false) {
   for (const name of ["judul", "deskripsi"]) {
     if (body[name] === undefined && !requireAll) continue;
     const value = typeof body[name] === "string" ? body[name].trim() : "";
-    if (!value) throw Object.assign(new Error(`${name === "judul" ? "Judul" : "Deskripsi"} program wajib diisi.`), { status: 400 });
+    if (!value || value.length > (name === "judul" ? 191 : 10000)) throw Object.assign(new Error(`${name === "judul" ? "Judul" : "Deskripsi"} program wajib diisi.`), { status: 400 });
     fields[name] = value;
   }
   if (body.targetDana !== undefined || requireAll) {
     const value = Number(body.targetDana);
-    if (!Number.isFinite(value) || value <= 0) throw Object.assign(new Error("Target dana harus lebih dari 0."), { status: 400 });
+    if (!["number", "string"].includes(typeof body.targetDana) || !Number.isFinite(value) || value <= 0 || value > Number.MAX_SAFE_INTEGER) throw Object.assign(new Error("Target dana harus lebih dari 0."), { status: 400 });
     fields.targetDana = value;
   }
   return fields;
@@ -45,14 +44,12 @@ function sendError(res, error, fallback) {
 // Panel pengurus tetap menerima relasi lengkap setelah token diverifikasi.
 exports.getAllProgram = async (req, res) => {
   try {
-    let admin = false;
-    try {
-      const token = req.headers?.authorization?.replace(/^Bearer\s+/i, "");
-      if (token && process.env.JWT_SECRET) admin = isStaff(jwt.verify(token, process.env.JWT_SECRET).role);
-    } catch { /* Token tidak valid: gunakan data publik. */ }
+    const admin = can(req.user?.role, "summary.view");
     const programs = await prisma.programDonasi.findMany({
       ...(admin ? { include: {
-        donasi: { select: { id: true, jumlah: true, status: true, createdAt: true }, orderBy: { createdAt: "desc" } },
+        donasi: can(req.user?.role, "donation.view")
+          ? { select: { id: true, jumlah: true, status: true, createdAt: true }, orderBy: { createdAt: "desc" } }
+          : { where: { status: "BERHASIL" }, select: { jumlah: true, status: true } },
         penyaluranBantuan: true,
       } } : { select: {
         id: true, judul: true, deskripsi: true, imageUrl: true,
@@ -110,16 +107,16 @@ exports.deleteProgram = async (req, res) => {
   try {
     const id = programId(req.params.id);
     if (!id) return res.status(400).json({ message: "ID program tidak valid." });
-    const existing = await prisma.programDonasi.findUnique({
-      where: { id },
-      include: { _count: { select: { donasi: true, penyaluranBantuan: true } } },
+    const existing = await prisma.$transaction(async tx => {
+      const programs = await tx.$queryRaw`SELECT id FROM \`programdonasi\` WHERE id = ${id} FOR UPDATE`;
+      if (!programs.length) throw Object.assign(new Error('Program tidak ditemukan.'), { status: 404 });
+      const program = await tx.programDonasi.findUnique({ where: { id }, include: { _count: { select: { donasi: true, penyaluranBantuan: true } } } });
+      if (!program) throw Object.assign(new Error('Program tidak ditemukan.'), { status: 404 });
+      if (program._count.donasi || program._count.penyaluranBantuan) throw Object.assign(new Error('Program memiliki riwayat donasi atau penyaluran dan tidak dapat dihapus demi menjaga laporan.'), { status: 409 });
+      if (isManagedProgramImage(program.imagePublicId)) assertProgramImageStorageReady();
+      await tx.programDonasi.delete({ where: { id } });
+      return program;
     });
-    if (!existing) return res.status(404).json({ message: "Program tidak ditemukan." });
-    if (existing._count.donasi || existing._count.penyaluranBantuan) {
-      return res.status(409).json({ message: "Program memiliki riwayat donasi atau penyaluran dan tidak dapat dihapus demi menjaga laporan." });
-    }
-    if (isManagedProgramImage(existing.imagePublicId)) assertProgramImageStorageReady();
-    await prisma.programDonasi.delete({ where: { id } });
     const cleanupPending = await cleanupImage(existing.imagePublicId);
     res.json({ message: "Program donasi berhasil dihapus!", cleanupPending });
   } catch (error) {
