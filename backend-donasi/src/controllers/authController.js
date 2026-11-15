@@ -181,11 +181,38 @@ exports.forgotPassword = async (req, res) => {
       return res.status(500).json({ message: "Konfigurasi server bermasalah: JWT_SECRET belum diatur." });
     }
 
-    const { SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM, CLIENT_URL } = process.env;
+    // const { SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM, CLIENT_URL } = process.env;
+    const {
+      SMTP_HOST, SMTP_PORT, SMTP_USER,
+      SMTP_PASS, SMTP_FROM, CLIENT_URL,
+      RESEND_API_KEY, EMAIL_FROM, EMAIL_REPLY_TO
+    } = process.env;
+
+    
+    // const smtpPort = Number(SMTP_PORT);
+    // if (!SMTP_HOST || !Number.isInteger(smtpPort) || smtpPort <= 0 || !SMTP_USER || !SMTP_PASS || !SMTP_FROM || !CLIENT_URL) {
+    //   return res.status(503).json({ message: "Pemulihan password belum tersedia. Hubungi pengurus yayasan." });
+    // }
+
     const smtpPort = Number(SMTP_PORT);
-    if (!SMTP_HOST || !Number.isInteger(smtpPort) || smtpPort <= 0 || !SMTP_USER || !SMTP_PASS || !SMTP_FROM || !CLIENT_URL) {
-      return res.status(503).json({ message: "Pemulihan password belum tersedia. Hubungi pengurus yayasan." });
-    }
+
+const emailConfigured = RESEND_API_KEY
+  ? Boolean(EMAIL_FROM)
+  : Boolean(
+      SMTP_HOST &&
+      Number.isInteger(smtpPort) &&
+      smtpPort > 0 &&
+      SMTP_USER &&
+      SMTP_PASS &&
+      SMTP_FROM
+    );
+
+if (!emailConfigured || !CLIENT_URL) {
+  return res.status(503).json({
+    message: "Pemulihan password belum tersedia. Hubungi pengurus yayasan.",
+  });
+}
+    
 
     const user = await prisma.user.findUnique({ where: { email } });
     if (user) {
@@ -195,17 +222,55 @@ exports.forgotPassword = async (req, res) => {
         { expiresIn: "15m" },
       );
       const resetUrl = new URL(`/reset-password/${resetToken}`, CLIENT_URL).toString();
-      const transporter = nodemailer.createTransport({
-        host: SMTP_HOST,
-        port: smtpPort,
-        secure: smtpPort === 465,
-        auth: { user: SMTP_USER, pass: SMTP_PASS },
-      });
-      await transporter.sendMail({
-        from: SMTP_FROM,
-        to: user.email,
-        ...resetPasswordEmail(resetUrl),
-      });
+      // const transporter = nodemailer.createTransport({
+      //   host: SMTP_HOST,
+      //   port: smtpPort,
+      //   secure: smtpPort === 465,
+      //   auth: { user: SMTP_USER, pass: SMTP_PASS },
+      // });
+      // await transporter.sendMail({
+      //   from: SMTP_FROM,
+      //   to: user.email,
+      //   ...resetPasswordEmail(resetUrl),
+      // });
+
+      const content = resetPasswordEmail(resetUrl);
+
+if (RESEND_API_KEY) {
+  const response = await fetch("https://api.resend.com/emails", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${RESEND_API_KEY}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      from: EMAIL_FROM,
+      to: [user.email],
+      ...content,
+      ...(EMAIL_REPLY_TO ? { reply_to: EMAIL_REPLY_TO } : {}),
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+
+  if (!response.ok) {
+    throw new Error(`Email provider returned HTTP ${response.status}`);
+  }
+} else {
+  const transporter = nodemailer.createTransport({
+    host: SMTP_HOST,
+    port: smtpPort,
+    secure: smtpPort === 465,
+    auth: { user: SMTP_USER, pass: SMTP_PASS },
+  });
+
+  await transporter.sendMail({
+    from: SMTP_FROM,
+    to: user.email,
+    ...resetPasswordEmail(resetUrl),
+  });
+}
+
+      
     }
 
     return res.json({ message: "Jika email terdaftar, tautan pemulihan akan dikirim ke alamat tersebut." });
