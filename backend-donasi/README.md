@@ -4,7 +4,7 @@ Express 5, Node.js 22, Prisma 5/MySQL, bcryptjs/JWT HS256. Aktif: autentikasi/pr
 
 ## Menjalankan
 
-Salin .env.example menjadi .env dan isi secara lokal. DATABASE_URL MySQL, JWT_SECRET acak minimal 32 karakter, CLIENT_URL, serta volume UPLOADS_DIR diperlukan sesuai lingkungan. SMTP untuk pemulihan password; Cloudinary untuk gambar program. Produksi wajib HTTPS dan NODE_ENV=production.
+Salin .env.example menjadi .env dan isi secara lokal. DATABASE_URL MySQL, JWT_SECRET acak minimal 32 karakter, CLIENT_URL, serta volume UPLOADS_DIR diperlukan sesuai lingkungan. Resend HTTPS API (Railway Hobby) atau SMTP untuk pemulihan password; Cloudinary untuk gambar program. Produksi wajib HTTPS dan NODE_ENV=production.
 
 ```sh
 npm ci
@@ -32,6 +32,13 @@ JWT baru terikat fingerprint hash password. Token lama tanpa fingerprint tetap b
 
 ## Batas rilis
 
-Belum siap go-live tanpa verifikasi staging: konfigurasi SMTP, HTTPS dan volume upload persisten harus tersedia; periksa kelengkapan foreign key, baseline migrasi dan kapitalisasi tabel MySQL target. Pembayaran, SMTP dan Cloudinary nyata belum diuji. Penyaluran belum memiliki idempotensi persisten lintas retry. Audit dependensi backend masih memiliki temuan moderate pada rantai ExcelJS/uuid; jangan melakukan downgrade major otomatis.
+Belum siap go-live tanpa verifikasi staging: konfigurasi email, HTTPS dan volume upload persisten harus tersedia; periksa kelengkapan foreign key, baseline migrasi dan kapitalisasi tabel MySQL target. Pembayaran, pengiriman email dan Cloudinary nyata belum diuji. Penyaluran belum memiliki idempotensi persisten lintas retry. Dependency UUID milik ExcelJS dikunci melalui override ke 11.1.1; kompatibilitas ekspor Excel diuji. Audit produksi terakhir tidak menemukan advisori; ulangi npm audit sebelum rilis berikutnya.
 
 Pengujian: npm test menjalankan unit/controller dan HTTP test dengan database mock. Tidak menggunakan database pengguna sebagai target tulis. File laporan, screenshot dan daftar akun dari workspace tidak disertakan dalam rilis kode ini.
+
+## Pemeriksaan rilis produksi
+
+Panduan operator dan acceptance: [deployment/RAILWAY_PRODUCTION.md](deployment/RAILWAY_PRODUCTION.md).
+Template Variables: [deployment/railway.env.example](deployment/railway.env.example).
+
+`npm run check:production` memeriksa konfigurasi produksi, database dan akses folder upload dalam mode ketat. Warning menghasilkan exit code 1; hasil tidak membuktikan pengiriman email, persistence setelah redeploy, backup atau status DNS domain. Pemeriksaan tidak memodifikasi database atau mengirim email.

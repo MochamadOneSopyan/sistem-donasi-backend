@@ -128,3 +128,88 @@ test('successful login for all 13 roles preserves bcrypt and issues account JWT 
     });
   } finally { if (previousSecret === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET = previousSecret; }
 });
+
+test('Resend HTTPS sends the reset template, handles failure, and requires a sender', async () => {
+  const keys = ['RESEND_API_KEY', 'EMAIL_FROM', 'EMAIL_REPLY_TO', 'CLIENT_URL', 'JWT_SECRET'];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  const originalFetch = global.fetch;
+  const originalError = console.error;
+  Object.assign(process.env, {
+    RESEND_API_KEY: 're_test', EMAIL_FROM: 'Yayasan <noreply@example.com>',
+    EMAIL_REPLY_TO: 'contact@example.com', CLIENT_URL: 'https://frontend.example.com', JWT_SECRET: 'test-recovery-secret',
+  });
+  let calls = 0;
+  let providerOk = true;
+  global.fetch = async (url, options) => {
+    calls++;
+    assert.equal(url, 'https://api.resend.com/emails');
+    assert.equal(options.method, 'POST');
+    assert.equal(options.headers.Authorization, 'Bearer re_test');
+    assert.ok(options.signal instanceof AbortSignal);
+    const mail = JSON.parse(options.body);
+    assert.deepEqual(mail.to, ['a@example.com']);
+    assert.equal(mail.from, process.env.EMAIL_FROM);
+    assert.equal(mail.reply_to, 'contact@example.com');
+    assert.match(mail.text, /https:\/\/frontend.example.com\/reset-password\//);
+    assert.match(mail.html, /15 menit/);
+    return { ok: providerOk, status: providerOk ? 200 : 403 };
+  };
+  const db = { user: { findUnique: async ({where}) => where.email === 'a@example.com' ? {id: 7, email: 'a@example.com', password: 'hash'} : null } };
+  try {
+    await withController(db, () => { throw new Error('SMTP must not be used'); }, async controller => {
+      const success = response();
+      await controller.forgotPassword({body: {email: 'a@example.com'}}, success);
+      assert.equal(success.statusCode, 200);
+      assert.equal(success.body.resetUrl, undefined);
+      const unknown = response();
+      await controller.forgotPassword({body: {email: 'unknown@example.com'}}, unknown);
+      assert.equal(unknown.body.message, success.body.message);
+      assert.equal(calls, 1);
+      providerOk = false;
+      console.error = () => {};
+      const failed = response();
+      await controller.forgotPassword({body: {email: 'a@example.com'}}, failed);
+      assert.equal(failed.statusCode, 503);
+      assert.equal(failed.body.resetUrl, undefined);
+      delete process.env.EMAIL_FROM;
+      const missing = response();
+      await controller.forgotPassword({body: {email: 'a@example.com'}}, missing);
+      assert.equal(missing.statusCode, 503);
+      assert.equal(calls, 2);
+    });
+  } finally {
+    global.fetch = originalFetch;
+    console.error = originalError;
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  }
+});
+
+test('recovery failures log only safe codes, never reset tokens or transport details', async () => {
+  const keys = ['RESEND_API_KEY', 'EMAIL_FROM', 'CLIENT_URL', 'JWT_SECRET'];
+  const previous = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  const previousError = console.error;
+  const messages = [];
+  Object.assign(process.env, {RESEND_API_KEY: 're_testonly', EMAIL_FROM: 'noreply@example.com', CLIENT_URL: 'invalid-origin', JWT_SECRET: 'test-only-recovery-secret'});
+  console.error = (...args) => messages.push(args);
+  try {
+    await withController({user: {findUnique: async () => ({id: 7, email: 'a@example.com', password: 'hash'})}}, async () => {}, async controller => {
+      const res = response();
+      await controller.forgotPassword({body: {email: 'a@example.com'}}, res);
+      assert.equal(res.statusCode, 503);
+      const logs = JSON.stringify(messages);
+      assert.match(logs, /ERR_INVALID_URL/);
+      assert.equal(logs.includes('reset-password'), false);
+      assert.equal(logs.includes('eyJ'), false);
+      assert.equal(logs.includes('invalid-origin'), false);
+    });
+  } finally {
+    console.error = previousError;
+    for (const key of keys) {
+      if (previous[key] === undefined) delete process.env[key];
+      else process.env[key] = previous[key];
+    }
+  }
+});

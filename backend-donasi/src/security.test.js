@@ -31,3 +31,29 @@ test('malformed requests produce JSON errors without stack traces', () => {
   errorHandler(Object.assign(new SyntaxError('secret must not leak'),{status:400}),{},res,()=>{});
   assert.equal(res.code,400);assert.equal(JSON.stringify(res.body).includes('secret'),false);
 });
+
+test('readiness supports Resend without SMTP and rejects malformed sender/key', () => {
+  const env = { NODE_ENV: 'production', DATABASE_URL: 'mysql://test/test', JWT_SECRET: 'x'.repeat(40), CLIENT_URL: 'https://foundation.example', RESEND_API_KEY: 're_testingonly', EMAIL_FROM: 'Yayasan <noreply@example.com>' };
+  assert.deepEqual(inspectConfiguration(env).errors, []);
+  assert.equal(inspectConfiguration(env).warnings.some(message => /password|SMTP/.test(message)), false);
+  assert.deepEqual(inspectConfiguration({...env, EMAIL_FROM: 'noreply@example.com'}).errors, []);
+  for (const EMAIL_FROM of ['', 'Yayasan', '"Yayasan <noreply@example.com>"', 'a@example.com\r\nBcc: b@example.com']) {
+    assert.ok(inspectConfiguration({...env, EMAIL_FROM}).errors.some(message => /EMAIL_FROM/.test(message)));
+  }
+  assert.ok(inspectConfiguration({...env, RESEND_API_KEY: 're invalid'}).errors.some(message => /RESEND_API_KEY/.test(message)));
+});
+
+test('release configuration rejects local origins, paths, demo mode and censored storage credentials', () => {
+  const base = {NODE_ENV: 'production', DATABASE_URL: 'mysql://test/test', JWT_SECRET: 'x'.repeat(40), CLIENT_URL: 'https://foundation.example'};
+  for (const override of [{CLIENT_URL: 'https://localhost'}, {CLIENT_URL: 'https://foundation.example/reset'}, {CLIENT_URL: 'https://user:pass@foundation.example'}, {CLIENT_URL: 'https://foundation.example?token=private'}, {CORS_ORIGINS: 'https://preview.example/path'}, {UPLOADS_DIR: 'relative'}, {DEMO_MODE: 'true'}, {EMAIL_REPLY_TO: 'not-an-email'}]) {
+    assert.ok(inspectConfiguration({...base, ...override}).errors.length);
+  }
+  assert.ok(inspectConfiguration({...base, CLOUDINARY_CLOUD_NAME: 'cloud', CLOUDINARY_API_KEY: '123', CLOUDINARY_API_SECRET: '*****'}).warnings.some(message => /Cloudinary/.test(message)));
+  assert.ok(inspectConfiguration({...base, RESEND_API_KEY: 're_testing', EMAIL_FROM: 'onboarding@resend.dev'}).warnings.some(message => /pengujian terbatas/.test(message)));
+});
+
+test('SMTP readiness accepts display-name sender and requires a valid port', () => {
+  const env = {DATABASE_URL: 'mysql://test/test', JWT_SECRET: 'x'.repeat(40), SMTP_HOST: 'smtp.example.com', SMTP_USER: 'user', SMTP_PASS: 'test-only', SMTP_FROM: 'Yayasan <noreply@example.com>', SMTP_PORT: '587'};
+  assert.equal(inspectConfiguration(env).warnings.some(message => /password/.test(message)), false);
+  assert.equal(inspectConfiguration({...env, SMTP_PORT: ''}).warnings.some(message => /password/.test(message)), true);
+});

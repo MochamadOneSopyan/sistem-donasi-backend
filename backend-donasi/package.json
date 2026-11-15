@@ -10,7 +10,8 @@
     "test": "node --test",
     "build": "echo 'No build step required'",
     "postinstall": "node node_modules/prisma/build/index.js generate",
-    "check:readiness": "node scripts/checkReadiness.js"
+    "check:readiness": "node scripts/checkReadiness.js",
+    "check:production": "node scripts/checkReadiness.js --production --database --uploads --strict"
   },
   "keywords": [],
   "author": "",
@@ -39,5 +40,10 @@
   },
   "prisma": {
     "seed": "node prisma/seed.js"
+  },
+  "overrides": {
+    "exceljs": {
+      "uuid": "11.1.1"
+    }
   }
 }

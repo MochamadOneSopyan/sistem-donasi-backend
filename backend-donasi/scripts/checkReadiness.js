@@ -1,8 +1,19 @@
 // Read-only preflight. Never prints environment values, credentials or user records.
 require('dotenv').config({ quiet: true });
 const { inspectConfiguration } = require('../src/config');
+const { inspectUploads, finalizeReadiness } = require('../src/readiness');
 async function check() {
-  const report = inspectConfiguration();
+  const production = process.argv.includes('--production');
+  const report = inspectConfiguration(production ? { ...process.env, NODE_ENV: 'production' } : process.env);
+  if (production && process.env.NODE_ENV !== 'production') report.errors.push('NODE_ENV aktual harus production untuk pemeriksaan rilis.');
+  report.scope = production ? 'production-environment' : 'local-environment';
+  report.uploads = { tested: false };
+  if (process.argv.includes('--uploads')) {
+    report.uploads = await inspectUploads();
+    if (!report.uploads.accessible) report.errors.push(report.uploads.error);
+    if (report.uploads.railwayVolumeCovered === false) report.errors.push('UPLOADS_DIR tidak berada di volume Railway yang terpasang.');
+  } else if (production) report.warnings.push('Penyimpanan belum diperiksa; gunakan --uploads.');
+  if (production && !process.argv.includes('--database')) report.warnings.push('Database belum diperiksa; gunakan --database.');
   report.database = { tested: false };
   if (process.argv.includes('--database')) {
     const prisma = require('../src/db');
@@ -29,6 +40,7 @@ async function check() {
       const integrity = Object.fromEntries(Object.entries(orphanCounts).map(([key, value]) => [key, Number(value)]));
       if (Object.values(integrity).some(count => count > 0)) report.errors.push('Ditemukan relasi orphan; perlu rekonsiliasi data, jangan menghapus otomatis.');
       report.database = { tested: true, connected: true, orphanCounts: integrity, migrationHistoryPresent: columns.some(c => c.TABLE_NAME === "_prisma_migrations"), tableCaseMode: Number(settings.caseMode), missingColumns: missing, missingRoles, foreignKeyCount: foreignKeys.length, casingDifferences };
+      if (!report.database.migrationHistoryPresent) report.warnings.push('Histori migrasi belum tersedia; perlukan baseline dan backup sebelum migrasi.');
       if (missingRoles.length) report.errors.push('Enum role database belum memuat semua 13 role.');
       if (foreignKeys.length < 6) report.warnings.push('Foreign key aktual kurang dari enam relasi schema; perlu audit integritas sebelum migrasi.');
       if (casingDifferences.length) report.warnings.push('Nama tabel aktual berbeda kapitalisasi; verifikasi ulang saat pindah ke MySQL Linux yang case-sensitive.');
@@ -38,7 +50,8 @@ async function check() {
       report.errors.push('Koneksi database gagal; rincian koneksi tidak ditampilkan.');
     } finally { await prisma.$disconnect(); }
   }
+  const failed = finalizeReadiness(report, process.argv.includes('--strict'));
   console.log(JSON.stringify(report, null, 2));
-  if (report.errors.length) process.exitCode = 1;
+  if (failed) process.exitCode = 1;
 }
 check().catch(() => { console.error('Pemeriksaan gagal; tidak ada data yang diubah.'); process.exitCode = 1; });
